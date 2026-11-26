@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#12171c">
+<title>Weigh Station</title>
+<style>
+/* Layout: one column, phone first. Header bar, then the active step (scan or weigh), then the recent log. */
+:root {
+  --bg: #f3f5f6;
+  --panel: #ffffff;
+  --ink: #12171c;
+  --muted: #5b6670;
+  --line: #d9dee2;
+  --accent: #0b6bcb;
+  --accent-ink: #ffffff;
+  --ok: #1d7a3e;
+  --ok-soft: #e3f3e8;
+  --warn: #9a5b00;
+  --warn-soft: #fdf1dc;
+  --bad: #b3261e;
+  --bad-soft: #fbe4e2;
+  --readout-bg: #12171c;
+  --readout-ink: #e9f2ec;
+  --readout-stable: #59d98b;
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Noto Sans Hebrew", Arial, sans-serif;
+  --mono: ui-monospace, "SF Mono", "Roboto Mono", Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0e1215; --panel: #171c21; --ink: #e6eaed; --muted: #9aa5ae; --line: #2a3138;
+    --accent: #4d9ff0; --accent-ink: #06121f; --ok: #5ccf86; --ok-soft: #14301f;
+    --warn: #f0b456; --warn-soft: #33260f; --bad: #f2867e; --bad-soft: #3a1714;
+    --readout-bg: #05080a; color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--bg); color: var(--ink); font: 16px/1.4 var(--font);
+  padding: env(safe-area-inset-top, 0px) max(12px, env(safe-area-inset-right, 0px))
+           calc(env(safe-area-inset-bottom, 0px) + 24px) max(12px, env(safe-area-inset-left, 0px));
+  -webkit-tap-highlight-color: transparent;
+}
+[hidden] { display: none !important; }
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+
+.wrap { max-width: 640px; margin: 0 auto; display: grid; gap: 12px; }
+
+/* header */
+.top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 10px; }
+.brand { font-weight: 700; font-size: 1.05rem; letter-spacing: .01em; margin-right: auto; }
+.brand small { display: block; font-weight: 500; color: var(--muted); font-size: .78rem; }
+.chip {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 12px;
+  border-radius: 999px; border: 1px solid var(--line); background: var(--panel); font-size: .85rem; font-weight: 600;
+}
+.chip .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+.chip.ok .dot { background: var(--ok); }
+.chip.warn .dot { background: var(--warn); }
+.chip.bad .dot { background: var(--bad); }
+.icon-btn { width: 40px; height: 36px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); font-size: 1.1rem; }
+
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 14px; display: grid; gap: 12px; }
+.panel h2 { margin: 0; font-size: .8rem; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+
+/* scan step */
+.viewfinder { position: relative; background: #000; border-radius: 10px; overflow: hidden; aspect-ratio: 4 / 3; max-width: 100%; }
+.viewfinder video { width: 100%; height: 100%; object-fit: cover; display: block; }
+.viewfinder .guide { position: absolute; left: 8%; right: 8%; top: 50%; height: 2px; background: #ff3b30; box-shadow: 0 0 8px #ff3b30; }
+.viewfinder .idle { position: absolute; inset: 0; display: grid; place-items: center; color: #cfd6db; text-align: center; padding: 16px; font-size: .95rem; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; }
+.row > * { flex: 1 1 auto; }
+input[type=text], input[type=url], input[type=number], select {
+  min-height: 48px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); width: 100%; min-width: 0;
+}
+.btn { min-height: 52px; padding: 0 18px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel); font-weight: 650; }
+.btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.btn.big { min-height: 60px; font-size: 1.1rem; }
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+.manual { display: flex; gap: 8px; }
+.manual input { flex: 1; font-family: var(--mono); }
+.manual .btn { flex: 0 0 auto; }
+
+/* weigh step */
+.product { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; align-items: start; }
+.product .code { font-family: var(--mono); font-size: 1.25rem; font-weight: 700; word-break: break-all; min-width: 0; }
+.product .name { grid-column: 1 / -1; color: var(--muted); min-height: 1.2em; }
+.sku { font-family: var(--mono); font-weight: 700; padding: 4px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); white-space: nowrap; }
+.sku.new { background: var(--warn-soft); border-color: var(--warn); color: var(--warn); }
+.readout {
+  background: var(--readout-bg); color: var(--readout-ink); border-radius: 12px; padding: 14px 16px;
+  display: grid; gap: 4px; font-variant-numeric: tabular-nums;
+}
+.readout .num { font-family: var(--mono); font-size: clamp(3.2rem, 17vw, 5.5rem); font-weight: 700; line-height: 1; text-align: right; letter-spacing: -.02em; }
+.readout .num small { font-size: .4em; font-weight: 600; margin-left: .2em; opacity: .7; }
+.readout.stable .num { color: var(--readout-stable); }
+.readout .meta { display: flex; justify-content: space-between; font-size: .8rem; opacity: .75; text-transform: uppercase; letter-spacing: .08em; }
+.dots { display: flex; gap: 8px; align-items: center; }
+.dots span { flex: 1; height: 10px; border-radius: 5px; background: var(--line); }
+.dots span.done { background: var(--ok); }
+.dots span.pending { background: var(--warn); }
+.dots b { font-variant-numeric: tabular-nums; font-size: .9rem; min-width: 3.2em; text-align: right; }
+.status { padding: 12px 14px; border-radius: 10px; font-weight: 650; background: var(--bg); border: 1px solid var(--line); }
+.status.ok { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); }
+.status.warn { background: var(--warn-soft); border-color: var(--warn); color: var(--warn); }
+.status.bad { background: var(--bad-soft); border-color: var(--bad); color: var(--bad); }
+.levels { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.levels span { color: var(--muted); font-size: .85rem; margin-right: 4px; }
+.levels button { min-height: 38px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel); font-weight: 600; }
+.levels button[aria-pressed=true] { background: var(--ink); color: var(--panel); border-color: var(--ink); }
+.actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.actions .wide { grid-column: 1 / -1; }
+
+/* log */
+.log { list-style: none; margin: 0; padding: 0; display: grid; }
+.log li { display: grid; grid-template-columns: auto 1fr auto; gap: 2px 10px; padding: 9px 0; border-top: 1px solid var(--line); font-size: .9rem; align-items: baseline; }
+.log li:first-child { border-top: 0; }
+.log .t { color: var(--muted); font-variant-numeric: tabular-nums; }
+.log .c { font-family: var(--mono); min-width: 0; overflow-wrap: anywhere; }
+.log .w { font-family: var(--mono); font-weight: 700; font-variant-numeric: tabular-nums; }
+.log .s { grid-column: 2 / -1; color: var(--muted); font-size: .8rem; }
+.log .s.pending { color: var(--warn); }
+.log .s.failed { color: var(--bad); }
+.empty { color: var(--muted); font-size: .9rem; }
+
+/* demo + settings */
+.demo { border-style: dashed; }
+dialog { border: 1px solid var(--line); border-radius: 14px; background: var(--panel); color: var(--ink); width: min(520px, calc(100vw - 24px)); padding: 16px; }
+dialog::backdrop { background: rgba(0,0,0,.45); }
+dialog form { display: grid; gap: 12px; }
+dialog label { display: grid; gap: 4px; font-size: .9rem; font-weight: 600; }
+dialog .hint { font-weight: 400; color: var(--muted); font-size: .8rem; }
+.check { display: flex !important; grid-template-columns: none; align-items: center; gap: 10px; }
+.check input { width: 22px; height: 22px; }
+.toast {
+  position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(env(safe-area-inset-bottom, 0px) + 16px);
+  background: var(--ink); color: var(--panel); padding: 12px 16px; border-radius: 12px; max-width: calc(100vw - 32px);
+  font-weight: 600; box-shadow: 0 6px 24px rgba(0,0,0,.25); z-index: 20;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .readout .num { transition: color .2s; }
+  .flash { animation: flash .6s ease-out; }
+  @keyframes flash { from { box-shadow: 0 0 0 6px var(--ok); } to { box-shadow: 0 0 0 0 transparent; } }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div class="brand">Weigh Station<small id="stationLabel">No station name</small></div>
+    <button class="chip" id="scaleChip" type="button"><span class="dot"></span><span id="scaleText">Connect scale</span></button>
+    <span class="chip" id="syncChip"><span class="dot"></span><span id="syncText">Sheet</span></span>
+    <button class="icon-btn" id="settingsBtn" type="button" aria-label="Settings">&#9881;</button>
+  </header>
+
+  <section class="panel demo" id="demoPanel" hidden>
+    <h2>Demo mode: simulated scale, data stays on this device</h2>
+    <div class="row">
+      <button class="btn" id="demoPlace" type="button">Place item (~274 g)</button>
+      <button class="btn" id="demoRandom" type="button">Place random item</button>
+      <button class="btn" id="demoRemove" type="button">Remove item</button>
+    </div>
+  </section>
+
+  <!-- STEP 1: scan -->
+  <section class="panel" id="scanView">
+    <h2>1 · Scan product barcode</h2>
+    <div class="viewfinder">
+      <video id="video" playsinline muted></video>
+      <div class="guide" id="guide" hidden></div>
+      <div class="idle" id="camIdle">Tap “Start camera” and hold the barcode across the red line.</div>
+    </div>
+    <div class="row">
+      <button class="btn primary big" id="camBtn" type="button">Start camera</button>
+    </div>
+    <form class="manual" id="manualForm" autocomplete="off">
+      <input type="text" id="manualCode" inputmode="numeric" placeholder="…or type / use a USB scanner" aria-label="Barcode">
+      <button class="btn" type="submit">Go</button>
+    </form>
+  </section>
+
+  <!-- STEP 2: weigh -->
+  <section class="panel" id="weighView" hidden>
+    <h2>2 · Weigh</h2>
+    <div class="product">
+      <div class="code" id="pCode"></div>
+      <div class="sku" id="pSku"></div>
+      <div class="name" id="pName"></div>
+    </div>
+    <div class="dots" id="dots"></div>
+    <div class="readout" id="readout">
+      <div class="meta"><span id="rState">No scale</span><span>grams</span></div>
+      <div class="num"><span id="rNum">—</span><small>g</small></div>
+    </div>
+    <div class="status" id="status">Connect the scale.</div>
+    <div class="levels" id="levels"><span>Packaging</span></div>
+    <div class="actions">
+      <button class="btn" id="saveBtn" type="button">Save now</button>
+      <button class="btn" id="undoBtn" type="button">Undo last</button>
+      <button class="btn primary big wide" id="nextBtn" type="button">Next product</button>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Recent weighings (this device)</h2>
+    <ul class="log" id="log"></ul>
+    <div class="empty" id="logEmpty">Nothing yet. Scan a product to start.</div>
+  </section>
+</div>
+
+<dialog id="settings">
+  <form method="dialog" id="settingsForm">
+    <strong>Settings (this device)</strong>
+    <label>Station name
+      <input type="text" id="sStation" placeholder="e.g. Tablet 2 / Aisle 4">
+      <span class="hint">Saved with every weighing so you know where it came from.</span>
+    </label>
+    <label>Google Sheet link
+      <input type="url" id="sUrl" placeholder="https://script.google.com/macros/s/…/exec">
+      <span class="hint">The web app URL from the Apps Script deployment.</span>
+    </label>
+    <label>Weighings per product
+      <input type="number" id="sTarget" min="1" max="20" step="1">
+    </label>
+    <label class="check"><input type="checkbox" id="sAuto"> Save automatically when the weight is stable</label>
+    <div class="row">
+      <button class="btn" type="button" id="sTest">Test sheet link</button>
+      <button class="btn primary" value="save" id="sSave">Save</button>
+    </div>
+    <div class="hint" id="sMsg"></div>
+  </form>
+</dialog>
+
+<div class="toast" id="toast" role="status" hidden></div>
+
+<script src="config.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
