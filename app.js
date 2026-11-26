@@ -194,6 +194,7 @@ async function beginProduct(barcode) {
     if (!cur || cur.barcode !== barcode) return;
     sheetOnline = true; setSyncState();
     cur.sku = r.sku; cur.name = r.product_name || ''; cur.baseCount = r.count || 0; cur.lookedUp = true;
+    cur.info = r.info || null;
     cur.isNew = !r.sku;
     if (cur.baseCount >= settings.target) toast(`This product already has ${cur.baseCount} weighings. Extra ones are fine.`);
   } catch (e) {
@@ -386,7 +387,21 @@ function render() {
   const skuEl = $('pSku');
   skuEl.className = 'sku' + (cur.sku ? '' : ' new');
   skuEl.textContent = cur.sku ? 'SKU ' + cur.sku : (cur.lookedUp ? 'NEW · SKU on save' : 'SKU …');
-  $('pName').textContent = cur.name || (cur.sku ? 'No description yet' : '');
+  $('pName').textContent = cur.name || (cur.lookedUp ? 'Not found online, add the name in the sheet later' : '');
+  $('pName').classList.toggle('web', !!cur.name);
+  // product info from the web lookup: photo, brand, quantity (all set as text / checked https URL)
+  const info = cur.info;
+  $('pInfoRow').hidden = !info;
+  if (info) {
+    const img = $('pImg');
+    const url = /^https:\/\//.test(info.image_url || '') ? info.image_url : '';
+    if (img.dataset.src !== url) {
+      img.dataset.src = url; img.hidden = !url;
+      if (url) { img.onerror = () => { img.hidden = true; }; img.src = url; } else img.removeAttribute('src');
+    }
+    $('pMeta').textContent = [info.brand, info.quantity].filter(Boolean).join(' · ');
+    $('pSrc').textContent = info.source ? 'from ' + info.source : '';
+  }
   // progress
   const dots = $('dots'); dots.textContent = '';
   const total = Math.max(settings.target, doneCount());
@@ -512,7 +527,12 @@ const demo = {
     if (body.action === 'lookup') {
       const p = db.products[body.barcode];
       const n = db.rows.filter((r) => r.barcode === body.barcode).length;
-      return { ok: true, sku: p ? p.sku : null, product_name: '', count: n };
+      // demo: barcodes ending in an even digit "are found online"
+      const info = /[02468]$/.test(body.barcode)
+        ? { name: 'Demo product ' + body.barcode.slice(-4), brand: 'Demo brand', quantity: '275 g',
+            image_url: 'https://images.openfoodfacts.org/images/products/301/762/042/2003/front_en.879.400.jpg', source: 'Open Food Facts (demo)' }
+        : null;
+      return { ok: true, sku: p ? p.sku : null, product_name: info ? info.name : '', count: n, info };
     }
     if (body.action === 'add') {
       if (db.rows.some((r) => r.id === body.id)) return { ok: true, duplicate: true };

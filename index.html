@@ -90,6 +90,10 @@ input[type=text], input[type=url], input[type=number], select {
 .product { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; align-items: start; }
 .product .code { font-family: var(--mono); font-size: 1.25rem; font-weight: 700; word-break: break-all; min-width: 0; }
 .product .name { grid-column: 1 / -1; color: var(--muted); min-height: 1.2em; }
+.product .name.web { color: var(--ink); font-weight: 650; font-size: 1.05rem; }
+.pinfo { grid-column: 1 / -1; display: flex; gap: 12px; align-items: center; font-size: .9rem; }
+.pinfo img { width: 72px; height: 72px; object-fit: contain; background: #fff; border-radius: 8px; border: 1px solid var(--line); flex: 0 0 auto; }
+.pinfo .src { color: var(--muted); font-size: .78rem; }
 .sku { font-family: var(--mono); font-weight: 700; padding: 4px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); white-space: nowrap; }
 .sku.new { background: var(--warn-soft); border-color: var(--warn); color: var(--warn); }
 .readout {
@@ -191,6 +195,10 @@ dialog .hint { font-weight: 400; color: var(--muted); font-size: .8rem; }
       <div class="code" id="pCode"></div>
       <div class="sku" id="pSku"></div>
       <div class="name" id="pName"></div>
+      <div class="pinfo" id="pInfoRow" hidden>
+        <img id="pImg" alt="" referrerpolicy="no-referrer" hidden>
+        <div><div id="pMeta"></div><div class="src" id="pSrc"></div></div>
+      </div>
     </div>
     <div class="dots" id="dots"></div>
     <div class="readout" id="readout">
