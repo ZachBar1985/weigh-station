@@ -79,6 +79,7 @@ async function connectScale() {
     if (scale.device && scale.device !== device) {
       try { scale.device.gatt.disconnect(); } catch (e) { /* ignore */ }
     }
+    if (scale.device !== device) scale.label = '';
     scale.device = device;
     device.addEventListener('gattserverdisconnected', onDisconnected);
     await gattConnect();
@@ -100,10 +101,34 @@ async function gattConnect() {
     });
     await ch.startNotifications();
     scale.connected = true;
-    toast('Scale connected');
+    if (!scale.label) scale.label = await readScaleLabel(svc);
+    announceScale();
   } finally {
     scale.connecting = false; setScaleState(); render();
   }
+}
+// The scale's own address (read-only characteristic 0x2c10) tells identical scales apart.
+// Shown as its last two bytes, e.g. "5F:A8", the same on every phone/tablet. Read only, never written.
+async function readScaleLabel(svc) {
+  try {
+    const v = await (await svc.getCharacteristic(0x2c10)).readValue();
+    let b = Array.from(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+    if (b.length < 6) return '';
+    b = b.slice(0, 6);
+    // stored either as printed (D0:5C:…) or byte-reversed (…:5C:D0); this model's addresses start D0:5C
+    if (b[5] === 0xd0 && b[4] === 0x5c && b[0] !== 0xd0) b.reverse();
+    return b.slice(4).map((x) => x.toString(16).toUpperCase().padStart(2, '0')).join(':');
+  } catch (e) { return ''; }
+}
+function announceScale() {
+  const label = scale.label;
+  const last = store.get('lastScale', '');
+  if (label && last && label !== last) {
+    toast(`Connected to scale ${label}. Last time this device used scale ${last}. Is this the right one?`, 7000);
+  } else {
+    toast(label ? `Connected to scale ${label}` : 'Scale connected');
+  }
+  if (label) store.set('lastScale', label);
 }
 let reconnectTimer = null;
 function onDisconnected() {
@@ -119,7 +144,7 @@ function onDisconnected() {
 function setScaleState() {
   const chip = $('scaleChip');
   chip.className = 'chip ' + (scale.connected ? 'ok' : scale.connecting || scale.device ? 'warn' : 'bad');
-  $('scaleText').textContent = scale.connected ? (scale.device && scale.device.name || 'Scale') + ' ✓'
+  $('scaleText').textContent = scale.connected ? (scale.label ? 'Scale ' + scale.label : (scale.device && scale.device.name || 'Scale')) + ' ✓'
     : scale.connecting ? 'Connecting…' : scale.device ? 'Reconnecting… (tap)' : 'Connect scale';
 }
 
@@ -487,9 +512,9 @@ function localIso(d) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 let toastTimer = null;
-function toast(msg) {
+function toast(msg, ms = 3800) {
   const t = $('toast'); t.textContent = msg; t.hidden = false;
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, 3800);
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, ms);
 }
 function buzz(p) { try { if (navigator.vibrate) navigator.vibrate(p); } catch (e) { /* ignore */ } }
 let audioCtx = null;
@@ -511,7 +536,11 @@ async function keepAwake() {
 const demo = {
   target: 0, shown: 0, timer: null,
   connect() {
-    scale.device = { name: 'Demo scale' }; scale.connected = true; setScaleState(); render();
+    scale.device = { name: 'Demo scale' }; scale.connected = true;
+    // fake 0x2c10 read: address D0:5C:00:16:5F:A8 stored byte-reversed, as BLE often does
+    const fakeSvc = { getCharacteristic: async () => ({ readValue: async () => new DataView(new Uint8Array([0xa8, 0x5f, 0x16, 0x00, 0x5c, 0xd0]).buffer) }) };
+    readScaleLabel(fakeSvc).then((l) => { scale.label = l; announceScale(); setScaleState(); });
+    setScaleState(); render();
     clearInterval(this.timer);
     this.timer = setInterval(() => {
       const d = this.target - this.shown;
