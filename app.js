@@ -13,7 +13,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // ------------------------------------------------------------ per-device storage (best effort)
 const store = {
   get(k, d) { try { const v = localStorage.getItem('ws.' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
-  set(k, v) { try { localStorage.setItem('ws.' + k, JSON.stringify(v)); } catch (e) { /* private mode */ } },
+  set(k, v) { try { localStorage.setItem('ws.' + k, JSON.stringify(v)); return true; } catch (e) { return false; /* private mode / full */ } },
 };
 const settings = {
   station: store.get('station', ''),
@@ -169,20 +169,22 @@ async function api(body) {
 
 let outbox = store.get('outbox', []);              // weighings not yet confirmed by the sheet
 let flushing = false, flushTimer = null;
-function persistOutbox() { store.set('outbox', outbox); setSyncState(); }
+function persistOutbox() { const ok = store.set('outbox', outbox); setSyncState(); return ok; }
 async function flushOutbox() {
   if (flushing) return;
   flushing = true; clearTimeout(flushTimer);
   try {
     while (outbox.length) {
       const rec = outbox[0];
+      // remove by identity, not position: the list may change while a request is in flight
+      const drop = () => { const k = outbox.indexOf(rec); if (k >= 0) outbox.splice(k, 1); persistOutbox(); };
       try {
         const res = await api(rec);
-        outbox.shift(); persistOutbox();
+        drop();
         onSaved(rec, res);
       } catch (e) {
         if (e instanceof SheetError) {             // permanent: don't block the queue
-          outbox.shift(); persistOutbox();
+          drop();
           onSaveFailed(rec, e.message);
         } else {
           sheetOnline = false; setSyncState();
@@ -204,24 +206,63 @@ function setSyncState() {
 }
 
 // ------------------------------------------------------------ current product
-let cur = null;   // { barcode, sku, isNew, name, baseCount, items:[{id, grams, status}], finished }
+// cur = { barcode, sku, isNew, name, info, lookedUp, finished,
+//         list: [{ id, g, at, station, status: 'saved'|'pending'|'failed', mine }],   every weighing of the product
+//         photo: { id, dataUrl, status } }                                           photo taken on this device
+let cur = null;
 let log = store.get('log', []);
 
-function doneCount() { return cur ? cur.baseCount + cur.items.filter((i) => i.status !== 'failed').length : 0; }
+function liveItems() { return cur ? cur.list.filter((i) => i.status !== 'failed') : []; }
+function doneCount() { return liveItems().length; }
+
+// A reading far from the product's median is probably wrong (pressed scale, bag touching the table...).
+const ODD_MIN_G = 2, ODD_PCT = 0.015;
+function oddItems() {
+  const live = liveItems().filter((i) => typeof i.g === 'number');
+  if (live.length < 3) return new Set();
+  const s = live.map((i) => i.g).sort((a, b) => a - b);
+  const m = s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
+  const tol = Math.max(ODD_MIN_G, m * ODD_PCT);
+  return new Set(live.filter((i) => Math.abs(i.g - m) > tol));
+}
+// "finished" (auto-return to scanning once the item is lifted) only after weighing here, with no odd reading
+function updateFinished() {
+  if (!cur) return;
+  cur.finished = cur.list.some((i) => i.mine) && doneCount() >= settings.target && oddItems().size === 0;
+}
+// server list + this device's weighings the server does not know yet; deletions waiting to send stay hidden
+function mergeList(server) {
+  const ids = new Set(server.map((x) => x.id));
+  const deleting = new Set(outbox.filter((r) => r.action === 'delete').map((r) => r.id));
+  const out = server.filter((x) => !deleting.has(x.id))
+    .map((x) => ({ id: x.id, g: x.g, at: x.at, station: x.station, status: 'saved', mine: false }));
+  const mineById = new Map(cur.list.filter((i) => i.mine).map((i) => [i.id, i]));
+  out.forEach((x) => { if (mineById.has(x.id)) x.mine = true; });
+  cur.list.filter((i) => i.mine && i.status !== 'failed' && !ids.has(i.id) && !deleting.has(i.id)).forEach((i) => out.push(i));
+  outbox.filter((r) => r.action === 'add' && r.barcode === cur.barcode && !out.some((x) => x.id === r.id))
+    .forEach((r) => out.push({ id: r.id, g: Math.round(r.weight_g * 10) / 10, at: r.measured_at, station: r.station, status: 'pending', mine: true }));
+  return out;
+}
 
 async function beginProduct(barcode) {
   stopCamera();
-  cur = { barcode, sku: null, isNew: false, name: '', baseCount: 0, items: [], finished: false, lookedUp: false };
+  cur = { barcode, sku: null, isNew: false, name: '', info: null, list: [], finished: false, lookedUp: false, photo: null };
+  cur.list = mergeList([]);                              // weighings of this barcode still waiting to send
+  const waitingPhoto = outbox.find((r) => r.action === 'photo' && r.barcode === barcode);
+  if (waitingPhoto) cur.photo = { id: waitingPhoto.id, dataUrl: 'data:image/jpeg;base64,' + waitingPhoto.data, status: 'pending' };
   scale.zeroSeen = true;     // an item already on the scale counts as weighing 1
   showView('weigh'); render();
   try {
     const r = await api({ action: 'lookup', barcode });
     if (!cur || cur.barcode !== barcode) return;
     sheetOnline = true; setSyncState();
-    cur.sku = r.sku; cur.name = r.product_name || ''; cur.baseCount = r.count || 0; cur.lookedUp = true;
+    cur.sku = r.sku; cur.name = r.product_name || ''; cur.lookedUp = true;
     cur.info = r.info || null;
     cur.isNew = !r.sku;
-    if (cur.baseCount >= settings.target) toast(`This product already has ${cur.baseCount} weighings. Extra ones are fine.`);
+    const server = r.items || Array.from({ length: r.count || 0 }, () => ({ id: null, g: null, at: '', station: '' }));
+    cur.list = mergeList(server);
+    updateFinished();
+    if (server.length >= settings.target) toast(`This product already has ${server.length} weighings. Extra ones are fine.`);
   } catch (e) {
     if (e instanceof SheetError) toast(e.message);
     else { sheetOnline = false; setSyncState(); }
@@ -236,54 +277,109 @@ function saveWeighing(grams) {
     packaging_level: settings.level, station: settings.station,
   };
   scale.zeroSeen = false;                        // require lifting the item before the next weighing
-  cur.items.push({ id: rec.id, grams, status: 'pending' });
+  const item = { id: rec.id, g: Math.round(grams * 10) / 10, at: rec.measured_at, station: settings.station, status: 'pending', mine: true };
+  cur.list.push(item);
   addLog({ id: rec.id, barcode: cur.barcode, sku: cur.sku, grams, n: doneCount(), at: Date.now(), status: 'pending' });
   outbox.push(rec); persistOutbox();
   buzz([60]); beep(1320);
   $('readout').classList.remove('flash'); void $('readout').offsetWidth; $('readout').classList.add('flash');
-  if (doneCount() >= settings.target) { cur.finished = true; beep(1760, 0.18); }
+  updateFinished();
+  if (oddItems().has(item)) { buzz([200, 100, 200]); beep(440, 0.3); toast(`${item.g.toFixed(1)} g looks different from the other readings. Check it in the list.`, 6000); }
+  else if (cur.finished) beep(1760, 0.18);
   render();
   flushOutbox();
 }
 
 function onSaved(rec, res) {
   sheetOnline = true; setSyncState();
+  const here = cur && cur.barcode === rec.barcode;
+  if (rec.action === 'delete') {
+    if (here && res.items) { cur.list = mergeList(res.items); updateFinished(); render(); }
+    return;
+  }
+  if (rec.action === 'photo') {
+    if (here) {
+      if (res.sku) { cur.sku = res.sku; cur.isNew = false; }
+      if (cur.photo && cur.photo.id === rec.id) cur.photo.status = 'saved';
+      render();
+    }
+    toast(res.shared === false ? 'Photo saved, but your Google account blocks link sharing, so the sheet may not show it.' : 'Photo saved');
+    return;
+  }
   updateLog(rec.id, { status: 'saved', sku: res.sku, n: res.weighing_no });
-  if (cur && cur.barcode === rec.barcode) {
+  if (here) {
     cur.sku = res.sku; cur.isNew = false;
     if (res.product_name) cur.name = res.product_name;
-    const it = cur.items.find((i) => i.id === rec.id);
+    const it = cur.list.find((i) => i.id === rec.id);
     if (it) it.status = 'saved';
     render();
   }
 }
 function onSaveFailed(rec, msg) {
+  const here = cur && cur.barcode === rec.barcode;
+  if (rec.action === 'delete') { toast('Could not delete: ' + msg); return; }
+  if (rec.action === 'photo') {
+    if (here && cur.photo && cur.photo.id === rec.id) { cur.photo.status = 'failed'; render(); }
+    toast('Photo not saved: ' + msg); return;
+  }
   updateLog(rec.id, { status: 'failed' });
-  if (cur && cur.barcode === rec.barcode) {
-    const it = cur.items.find((i) => i.id === rec.id);
+  if (here) {
+    const it = cur.list.find((i) => i.id === rec.id);
     if (it) it.status = 'failed';
-    cur.finished = doneCount() >= settings.target;
+    updateFinished();
     render();
   }
   toast('Not saved: ' + msg);
 }
 
-async function undoLast() {
+// Delete one weighing (any station's). Works offline: the delete waits in the outbox like a weighing.
+function deleteItem(it, ask) {
+  if (!cur || !it) return;
+  if (!it.id) { toast('This weighing can only be deleted in the sheet.'); return; }
+  const label = (typeof it.g === 'number' ? it.g.toFixed(1) + ' g' : 'this weighing') + (it.station ? ` (${it.station})` : '');
+  if (ask && !confirm(`Delete ${label}?\nIt moves to the "Deleted" tab of the sheet.`)) return;
+  const idx = outbox.findIndex((r) => r.action === 'add' && r.id === it.id);
+  if (idx >= 0 && !(flushing && idx === 0)) outbox.splice(idx, 1);       // never sent: just drop it
+  else outbox.push({ action: 'delete', id: it.id, barcode: cur.barcode, station: settings.station });
+  persistOutbox();
+  cur.list = cur.list.filter((i) => i !== it);
+  updateLog(it.id, { status: 'deleted' });
+  updateFinished();
+  toast('Deleted ' + label);
+  render(); flushOutbox();
+}
+function undoLast() {
   if (!cur) return;
-  const it = [...cur.items].reverse().find((i) => i.status !== 'failed' && i.status !== 'undone');
-  if (!it) return;
-  const idx = outbox.findIndex((r) => r.id === it.id);
-  if (idx >= 0 && !(flushing && idx === 0)) {
-    outbox.splice(idx, 1); persistOutbox();
-  } else {
-    try { await api({ action: 'delete', id: it.id }); }
-    catch (e) { toast('Could not undo (offline?). Delete it in the sheet: ' + it.grams.toFixed(1) + ' g'); return; }
-  }
-  cur.items = cur.items.filter((i) => i !== it);
-  cur.finished = doneCount() >= settings.target;
-  updateLog(it.id, { status: 'undone' });
-  toast('Removed ' + it.grams.toFixed(1) + ' g');
-  render();
+  const it = [...cur.list].reverse().find((i) => i.mine && i.status !== 'failed');
+  if (it) deleteItem(it, false);
+}
+
+// ------------------------------------------------------------ product photo (fresh items, no web photo)
+async function shrinkPhoto(file, max = 1000, quality = 0.78) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const s = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement('canvas');
+    c.width = Math.round(img.naturalWidth * s); c.height = Math.round(img.naturalHeight * s);
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    return c.toDataURL('image/jpeg', quality);
+  } finally { URL.revokeObjectURL(url); }
+}
+async function onPhotoPicked(file) {
+  if (!file || !cur) return;
+  try {
+    const dataUrl = await shrinkPhoto(file);
+    const rec = { action: 'photo', id: uid(), barcode: cur.barcode, data: dataUrl.split(',')[1], station: settings.station };
+    // keep only the newest photo of this product (but never touch a request that is in flight)
+    outbox = outbox.filter((r, i) => !(r.action === 'photo' && r.barcode === cur.barcode && !(flushing && i === 0)));
+    outbox.push(rec);
+    if (!persistOutbox()) toast('Phone storage is full: connect to Wi-Fi so waiting items can send before you close the app.', 7000);
+    cur.photo = { id: rec.id, dataUrl, status: 'pending' };
+    buzz([40]); render(); flushOutbox();
+  } catch (e) { toast('Could not read the photo: ' + (e && e.message || e)); }
 }
 
 function nextProduct() {
@@ -301,6 +397,8 @@ function onScaleChange() {
     else renderStatus();
     return;
   }
+  // enough weighings but one looks wrong: wait for the user to delete it (or tap Next product)
+  if (doneCount() >= settings.target && oddItems().size) { renderStatus(); return; }
   const g = readyReading();
   if (g != null && settings.autoSave) saveWeighing(g);
   else renderStatus();
@@ -414,32 +512,56 @@ function render() {
   skuEl.textContent = cur.sku ? 'SKU ' + cur.sku : (cur.lookedUp ? 'NEW · SKU on save' : 'SKU …');
   $('pName').textContent = cur.name || (cur.lookedUp ? 'Not found online, add the name in the sheet later' : '');
   $('pName').classList.toggle('web', !!cur.name);
-  // product info from the web lookup: photo, brand, quantity (all set as text / checked https URL)
+  // photo + brand/quantity: your own photo first, else the web photo (text only / checked https URL)
   const info = cur.info;
-  $('pInfoRow').hidden = !info;
-  if (info) {
-    const img = $('pImg');
-    const url = /^https:\/\//.test(info.image_url || '') ? info.image_url : '';
-    if (img.dataset.src !== url) {
-      img.dataset.src = url; img.hidden = !url;
-      if (url) { img.onerror = () => { img.hidden = true; }; img.src = url; } else img.removeAttribute('src');
-    }
-    $('pMeta').textContent = [info.brand, info.quantity].filter(Boolean).join(' · ');
-    $('pSrc').textContent = info.source ? 'from ' + info.source : '';
+  const webUrl = info && /^https:\/\//.test(info.image_url || '') ? info.image_url : '';
+  const src = cur.photo ? cur.photo.dataUrl : webUrl;
+  const key = cur.photo ? 'photo:' + cur.photo.id : webUrl;
+  $('pInfoRow').hidden = !(info || cur.photo);
+  const img = $('pImg');
+  if (img.dataset.key !== key) {
+    img.dataset.key = key; img.hidden = !src;
+    if (src) { img.onerror = () => { img.hidden = true; }; img.src = src; } else img.removeAttribute('src');
   }
+  $('pMeta').textContent = info ? [info.brand, info.quantity].filter(Boolean).join(' · ') : '';
+  $('pSrc').textContent = cur.photo
+    ? 'your photo' + (cur.photo.status === 'pending' ? ' · sending…' : cur.photo.status === 'failed' ? ' · NOT saved' : ' · saved')
+    : info && info.source ? (info.source === 'your photo' ? 'your photo' : 'from ' + info.source) : '';
+  const hasPhoto = !!src;
+  const pb = $('photoBtn');
+  pb.textContent = cur.photo || (info && info.source === 'your photo') ? '📷 Retake photo' : hasPhoto ? '📷 Take own photo' : '📷 Take photo (no photo yet)';
+  pb.className = 'btn' + (hasPhoto ? '' : ' primary');
   // progress
+  const live = liveItems();
+  const odd = oddItems();
   const dots = $('dots'); dots.textContent = '';
-  const total = Math.max(settings.target, doneCount());
-  const pendingIds = new Set(cur.items.filter((i) => i.status === 'pending').map((i) => i.id));
-  const live = cur.items.filter((i) => i.status !== 'failed');
+  const total = Math.max(settings.target, live.length);
   for (let i = 0; i < total; i++) {
     const s = document.createElement('span');
-    const localIdx = i - cur.baseCount;
-    if (i < cur.baseCount) s.className = 'done';
-    else if (localIdx < live.length) s.className = pendingIds.has(live[localIdx].id) ? 'pending' : 'done';
+    if (i < live.length) s.className = odd.has(live[i]) ? 'odd' : live[i].status === 'pending' ? 'pending' : 'done';
     dots.appendChild(s);
   }
-  const b = document.createElement('b'); b.textContent = `${doneCount()}/${settings.target}`; dots.appendChild(b);
+  const b = document.createElement('b'); b.textContent = `${live.length}/${settings.target}`; dots.appendChild(b);
+  // every weighing of this product, with a delete button
+  const ul = $('wlist'); ul.textContent = '';
+  live.forEach((it, i) => {
+    const li = document.createElement('li');
+    li.className = (odd.has(it) ? 'odd ' : '') + it.status;
+    const n = document.createElement('span'); n.className = 'n'; n.textContent = '#' + (i + 1);
+    const w = document.createElement('span'); w.className = 'g';
+    w.textContent = typeof it.g === 'number' ? it.g.toFixed(1) + ' g' : '…';
+    const m = document.createElement('span'); m.className = 'm';
+    m.textContent = [String(it.at || '').slice(11, 16), it.station,
+      it.status === 'pending' ? 'sending…' : '', odd.has(it) ? 'looks wrong' : ''].filter(Boolean).join(' · ');
+    w.appendChild(m);
+    const del = document.createElement('button');
+    del.type = 'button'; del.className = 'del'; del.textContent = '🗑';
+    del.setAttribute('aria-label', `Delete weighing ${i + 1}`);
+    del.disabled = !it.id;
+    del.onclick = () => deleteItem(it, true);
+    li.append(n, w, del); ul.appendChild(li);
+  });
+  ul.hidden = live.length === 0;
   // packaging buttons
   const lv = $('levels');
   lv.querySelectorAll('button').forEach((x) => x.remove());
@@ -449,7 +571,7 @@ function render() {
     btn.onclick = () => { settings.level = name; store.set('level', name); render(); };
     lv.appendChild(btn);
   });
-  $('undoBtn').disabled = !cur.items.some((i) => i.status !== 'failed');
+  $('undoBtn').disabled = !cur.list.some((i) => i.mine && i.status !== 'failed');
   renderReadout(); renderStatus(); renderLog();
 }
 function renderReadout() {
@@ -468,7 +590,13 @@ function renderStatus() {
   const st = $('status');
   const set = (cls, text) => { st.className = 'status ' + cls; st.textContent = text; };
   const ready = readyReading();
-  $('saveBtn').disabled = cur.finished || ready == null;
+  const odd = oddItems();
+  const waitOdd = odd.size > 0 && doneCount() >= settings.target;
+  $('saveBtn').disabled = cur.finished || waitOdd || ready == null;
+  if (waitOdd) {
+    return set('warn', [...odd].map((i) => i.g.toFixed(1) + ' g').join(', ') +
+      ' looks different from the other readings. Delete it (🗑) and weigh again, or tap Next product to keep it.');
+  }
   if (!scale.connected) return set('bad', scale.device ? 'Scale disconnected. Switch it on; reconnecting…' : 'Connect the scale (top right).');
   if (cur.finished) return set('ok', `All ${settings.target} weighings done. Lift the item to scan the next product.`);
   if (scale.grams == null) return set('', 'Waiting for the scale…');
@@ -486,7 +614,7 @@ function updateLog(id, patch) {
 }
 function renderLog() {
   const ul = $('log'); ul.textContent = '';
-  const shown = log.filter((e) => e.status !== 'undone').slice(0, 15);
+  const shown = log.filter((e) => e.status !== 'undone' && e.status !== 'deleted').slice(0, 15);
   $('logEmpty').hidden = shown.length > 0;
   shown.forEach((e) => {
     const li = document.createElement('li');
@@ -553,6 +681,7 @@ const demo = {
   async api(body) {
     await sleep(250);
     const db = this.db();
+    const items = (bc) => db.rows.filter((r) => r.barcode === bc).map((r) => ({ id: r.id, g: r.g, at: r.at || '', station: r.station || '' }));
     if (body.action === 'lookup') {
       const p = db.products[body.barcode];
       const n = db.rows.filter((r) => r.barcode === body.barcode).length;
@@ -561,20 +690,26 @@ const demo = {
         ? { name: 'Demo product ' + body.barcode.slice(-4), brand: 'Demo brand', quantity: '275 g',
             image_url: 'https://images.openfoodfacts.org/images/products/301/762/042/2003/front_en.879.400.jpg', source: 'Open Food Facts (demo)' }
         : null;
-      return { ok: true, sku: p ? p.sku : null, product_name: info ? info.name : '', count: n, info };
+      return { ok: true, sku: p ? p.sku : null, product_name: info ? info.name : '', count: n, info, items: items(body.barcode) };
     }
     if (body.action === 'add') {
       if (db.rows.some((r) => r.id === body.id)) return { ok: true, duplicate: true };
       let isNew = false;
       if (!db.products[body.barcode]) { db.products[body.barcode] = { sku: db.nextSku++ }; isNew = true; }
-      db.rows.push({ id: body.id, barcode: body.barcode, g: body.weight_g });
+      db.rows.push({ id: body.id, barcode: body.barcode, g: Math.round(body.weight_g * 10) / 10, at: body.measured_at, station: body.station || '' });
       store.set('demoDb', db);
       const n = db.rows.filter((r) => r.barcode === body.barcode).length;
       return { ok: true, sku: db.products[body.barcode].sku, is_new: isNew, weighing_no: n, count: n };
     }
     if (body.action === 'delete') {
+      const had = db.rows.some((r) => r.id === body.id);
       db.rows = db.rows.filter((r) => r.id !== body.id); store.set('demoDb', db);
-      return { ok: true, deleted: true };
+      return { ok: true, deleted: had, barcode: body.barcode, items: items(body.barcode) };
+    }
+    if (body.action === 'photo') {
+      let isNew = false;
+      if (!db.products[body.barcode]) { db.products[body.barcode] = { sku: db.nextSku++ }; isNew = true; store.set('demoDb', db); }
+      return { ok: true, sku: db.products[body.barcode].sku, is_new: isNew, photo_url: '', shared: true };
     }
     return { ok: false, error: 'unknown' };
   },
@@ -600,7 +735,7 @@ $('settingsForm').addEventListener('submit', () => {
   settings.sheetUrl = $('sUrl').value.trim(); store.set('sheetUrl', settings.sheetUrl);
   settings.target = Math.min(20, Math.max(1, parseInt($('sTarget').value, 10) || CFG.targetWeighings)); store.set('target', settings.target);
   settings.autoSave = $('sAuto').checked; store.set('autoSave', settings.autoSave);
-  if (cur) cur.finished = doneCount() >= settings.target;
+  updateFinished();
   render(); flushOutbox();
 });
 
@@ -617,6 +752,8 @@ $('manualForm').addEventListener('submit', (e) => {
 });
 $('saveBtn').addEventListener('click', () => { const g = readyReading(); if (g != null && cur && !cur.finished) saveWeighing(g); });
 $('undoBtn').addEventListener('click', undoLast);
+$('photoBtn').addEventListener('click', () => $('photoInput').click());
+$('photoInput').addEventListener('change', (e) => { const f = e.target.files && e.target.files[0]; e.target.value = ''; onPhotoPicked(f); });
 $('nextBtn').addEventListener('click', nextProduct);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { wakeLock = null; keepAwake(); flushOutbox(); } });
 window.addEventListener('online', flushOutbox);

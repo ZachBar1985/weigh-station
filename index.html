@@ -108,6 +108,17 @@ input[type=text], input[type=url], input[type=number], select {
 .dots span { flex: 1; height: 10px; border-radius: 5px; background: var(--line); }
 .dots span.done { background: var(--ok); }
 .dots span.pending { background: var(--warn); }
+.dots span.odd { background: var(--bad); }
+.wlist { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.wlist li { display: grid; grid-template-columns: 2.4em 1fr auto; align-items: center; gap: 8px; padding: 6px 6px 6px 10px; border: 1px solid var(--line); border-radius: 10px; }
+.wlist .n { color: var(--muted); font-variant-numeric: tabular-nums; font-size: .85rem; }
+.wlist .g { font-family: var(--mono); font-weight: 700; font-variant-numeric: tabular-nums; min-width: 0; }
+.wlist .m { display: block; font-family: var(--font); font-weight: 400; font-size: .78rem; color: var(--muted); overflow-wrap: anywhere; }
+.wlist li.pending .g { color: var(--warn); }
+.wlist li.odd { border-color: var(--bad); background: var(--bad-soft); }
+.wlist li.odd .m { color: var(--bad); font-weight: 600; }
+.wlist .del { width: 46px; height: 42px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); font-size: 1.1rem; }
+.wlist .del:disabled { opacity: .35; }
 .dots b { font-variant-numeric: tabular-nums; font-size: .9rem; min-width: 3.2em; text-align: right; }
 .status { padding: 12px 14px; border-radius: 10px; font-weight: 650; background: var(--bg); border: 1px solid var(--line); }
 .status.ok { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); }
@@ -200,7 +211,10 @@ dialog .hint { font-weight: 400; color: var(--muted); font-size: .8rem; }
         <div><div id="pMeta"></div><div class="src" id="pSrc"></div></div>
       </div>
     </div>
+    <button class="btn" id="photoBtn" type="button">📷 Take photo</button>
+    <input type="file" id="photoInput" accept="image/*" capture="environment" hidden>
     <div class="dots" id="dots"></div>
+    <ul class="wlist" id="wlist" aria-label="Weighings of this product" hidden></ul>
     <div class="readout" id="readout">
       <div class="meta"><span id="rState">No scale</span><span>grams</span></div>
       <div class="num"><span id="rNum">—</span><small>g</small></div>
